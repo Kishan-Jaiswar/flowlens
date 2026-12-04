@@ -203,7 +203,7 @@ export function scan(options: ScanOptions & FlowslensConfig): ScanResult {
   const prisma = loadPrismaSchema(loaded.roots);
 
   analyzeFrontend(loaded, graph, frontendConfig);
-  analyzeBackend(loaded, graph, { ...backendConfig, collectionAliases, prisma });
+  const backend = analyzeBackend(loaded, graph, { ...backendConfig, collectionAliases, prisma });
   // After the routes exist: `configure(consumer)` puts middleware in front of them.
   linkNestConsumerMiddleware(loaded.sourceFiles, (file) => loaded.rel(file), graph, apiPrefixes);
   linkGuardCalls(loaded.sourceFiles, graph);
@@ -215,7 +215,7 @@ export function scan(options: ScanOptions & FlowslensConfig): ScanResult {
    * Nest pass nor the route pass reaches. Must run after `analyzeFileRoutes`,
    * because it joins the route handlers those declared to the module functions.
    */
-  analyzeServerModules(loaded, graph, collectionAliases, prisma);
+  analyzeServerModules(loaded, graph, collectionAliases, prisma, backend.expressHandlers);
   // After the module pass: the worker's processor is one of its functions.
   linkQueueWorkers(loaded, graph);
   // Native-driver types, databases and indexes: after every query, before the relations read their fields.

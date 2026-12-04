@@ -7,6 +7,43 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+Found by scanning an Express service, two more Next.js frontends, and open-source
+MERN, Express, NestJS, Next.js + Mongoose and React + Redux apps.
+
+- **Express routes carry the prefix they are mounted at**: `app.use('/api/goals',
+require('./routes/goals'))`, nested routers, and mounts read from a list
+  (`routes.forEach((r) => router.use(r.path, r.route))`). Before, every route was
+  filed at its bare path and no frontend call matched.
+- **`router.route('/').get(a).post(b)` chains are routes.**
+- **An Express route reaches the controller, service and model behind it**, followed
+  through `require()`, `module.exports`, barrel files and `obj.method` (`userController.createUser`
+  → `userService.createUser` → `User.create`), including `asyncHandler(...)`/`catchAsync(...)`
+  wrappers. Before, these routes reached no collection.
+- **Pages Router API routes list only the verbs they handle**, per `case 'GET':` or
+  `if (method === 'GET')` with `const { method } = req`, and each verb shows only its
+  own queries.
+- **A loaded document's `remove()`, `deleteOne()` and `updateOne()`** are writes,
+  not only `save()`.
+- **Requests made through a service object** (`agent.Articles.del(slug)`,
+  `goalService.createGoal(data)`), **Redux `connect`** (`props.onFollow` from
+  `mapDispatchToProps`) and **Redux Toolkit thunks** (`createAsyncThunk`) reach the
+  button that sends them. A Zustand `create((set) => …)` store is not mistaken for one.
+- **`superagent`**, and any object whose `get`/`post`/… methods send through a client
+  (`requests.post('/users', body)`), are read as HTTP clients.
+- **Two components in one file with a handler of the same name** (`clickHandler`,
+  `createAppointment`) each keep their own; one used to take the other's requests.
+- **Button labels**: `&nbsp;` before the text, `className={classes}`, and
+  `dispatch(deleteGoal(id))` ("Delete Goal", not "Dispatch or Delete Goal") no longer
+  produce the wrong name.
+
+- **Express routes on an app made inside a function** (`function createServer() {
+const app = express(); app.get(...) }`) are found; before, such a service had no routes.
+- **A call to a prop such as `onClose()` no longer jumps to a handler of the same name
+  inside another file's component.** Close buttons, Escape handlers and page loads were
+  credited with work from unrelated pages (50 wrong links in one app).
+
 ## [1.4.1] - 2026-11-05
 
 ### Fixed

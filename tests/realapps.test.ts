@@ -581,3 +581,301 @@ describe('shapes from the clinic and medisage apps', () => {
     expect(call.meta?.['payloadKeys']).toEqual(['title', 'ok']);
   });
 });
+
+describe('shapes from whatsapp-sender and clinic-app', () => {
+  const app = mkdtempSync(join(tmpdir(), 'flowlens-scoped-'));
+  const put = (rel: string, text: string): void => {
+    mkdirSync(join(app, rel, '..'), { recursive: true });
+    writeFileSync(join(app, rel), text, 'utf8');
+  };
+  put(
+    'server/server.js',
+    `const express = require('express');
+     function createServer() {
+       const app = express();
+       app.get('/health', (_req, res) => res.json({ ok: true }));
+       app.post('/send', async (req, res) => res.json({}));
+       return app;
+     }
+     module.exports = { createServer };`,
+  );
+  put(
+    'web/pages/services.js',
+    `export default function Services() {
+       const onClose = () => { fetch('/api/services/reset', { method: 'POST' }); };
+       return <Modal onClose={onClose} />;
+     }`,
+  );
+  put(
+    'web/components/Popup.js',
+    `export const Popup = ({ onClose }) => {
+       const handleEsc = (e) => { if (e.key === 'Escape') onClose?.(); };
+       return <div onKeyDown={handleEsc}><button onClick={() => onClose()}>Close</button></div>;
+     };`,
+  );
+  const graph = scan({ root: app }).graph;
+
+  it('reads routes off an app created inside a factory function', () => {
+    const routes = graph.allNodes().filter((node) => node.kind === 'route');
+    expect(routes.map((route) => route.label).sort()).toEqual(['GET /health', 'POST /send']);
+  });
+
+  it('does not call a handler declared inside another file’s component', () => {
+    const scoped = graph.allNodes().find((node) => node.label === 'Services.onClose')!;
+    const callers = graph.edgesTo(scoped.id).filter((edge) => edge.kind === 'calls');
+    expect(callers.map((edge) => edge.from)).not.toContainEqual(
+      expect.stringContaining('components/Popup.js'),
+    );
+  });
+});
+
+describe('shapes from open-source MERN, Express, Next.js and Redux apps', () => {
+  const app = mkdtempSync(join(tmpdir(), 'flowlens-oss-'));
+  const put = (rel: string, text: string): void => {
+    mkdirSync(join(app, rel, '..'), { recursive: true });
+    writeFileSync(join(app, rel), text, 'utf8');
+  };
+  // Express: mounts (inline require, nested, from a list), `.route()` chains, controllers
+  // in their own files, services behind a barrel, a loaded document removed.
+  put(
+    'backend/server.js',
+    `const express = require('express');
+     const app = express();
+     app.use('/api/goals', require('./routes/goalRoutes'));
+     app.use('/v1', require('./routes/v1'));`,
+  );
+  put(
+    'backend/routes/goalRoutes.js',
+    `const express = require('express');
+     const router = express.Router();
+     const { getGoals, deleteGoal } = require('../controllers/goalController');
+     router.route('/').get(getGoals);
+     router.route('/:id').delete(deleteGoal);
+     module.exports = router;`,
+  );
+  put(
+    'backend/routes/v1/index.js',
+    `const express = require('express');
+     const userRoute = require('./user.route');
+     const router = express.Router();
+     const defaultRoutes = [{ path: '/users', route: userRoute }];
+     defaultRoutes.forEach((route) => { router.use(route.path, route.route); });
+     module.exports = router;`,
+  );
+  put(
+    'backend/routes/v1/user.route.js',
+    `const express = require('express');
+     const { userController } = require('../../controllers');
+     const router = express.Router();
+     router.route('/').post(userController.createUser);
+     module.exports = router;`,
+  );
+  put(
+    'backend/controllers/index.js',
+    `module.exports.userController = require('./user.controller');`,
+  );
+  put(
+    'backend/controllers/user.controller.js',
+    `const { userService } = require('../services');
+     const createUser = catchAsync(async (req, res) => { res.send(await userService.createUser(req.body)); });
+     module.exports = { createUser };`,
+  );
+  put('backend/services/index.js', `module.exports.userService = require('./user.service');`);
+  put(
+    'backend/services/user.service.js',
+    `const User = require('../models/userModel');
+     const createUser = async (body) => User.create(body);
+     module.exports = { createUser };`,
+  );
+  put(
+    'backend/controllers/goalController.js',
+    `const Goal = require('../models/goalModel');
+     const getGoals = asyncHandler(async (req, res) => { res.json(await Goal.find({})); });
+     const deleteGoal = asyncHandler(async (req, res) => {
+       const goal = await Goal.findById(req.params.id);
+       await goal.remove();
+     });
+     module.exports = { getGoals, deleteGoal };`,
+  );
+  put(
+    'backend/models/goalModel.js',
+    `const mongoose = require('mongoose');
+     module.exports = mongoose.model('Goal', mongoose.Schema({ text: String }));`,
+  );
+  put(
+    'backend/models/userModel.js',
+    `const mongoose = require('mongoose');
+     module.exports = mongoose.model('User', mongoose.Schema({ name: String }));`,
+  );
+  // Next.js Pages Router: `switch (method)` with `const { method } = req`.
+  put(
+    'web/pages/api/pets/index.js',
+    `import Pet from '../../../models/Pet';
+     export default async function handler(req, res) {
+       const { method } = req;
+       switch (method) {
+         case 'GET': res.json(await Pet.find({})); break;
+         case 'POST': res.json(await Pet.create(req.body)); break;
+         default: res.status(400).end();
+       }
+     }`,
+  );
+  put(
+    'web/models/Pet.js',
+    `import mongoose from 'mongoose';
+     export default mongoose.model('Pet', new mongoose.Schema({ name: String }));`,
+  );
+  // React: superagent behind a `requests` object, a service object, Redux `connect`,
+  // a Toolkit thunk, a Zustand store, two components in one file, and labels.
+  put(
+    'web/src/agent.js',
+    `import superagent from 'superagent';
+     const requests = {
+       get: (url) => superagent.get(url),
+       del: (url) => superagent.del(url),
+       post: (url, body) => superagent.post(url, body),
+     };
+     const Articles = { del: (slug) => requests.del(\`/articles/\${slug}\`), feed: () => requests.get('/articles/feed'), all: () => requests.get('/articles') };
+     const Profile = { follow: (name) => requests.post(\`/profiles/\${name}/follow\`) };
+     export default { Articles, Profile };`,
+  );
+  put(
+    'web/src/ArticleActions.js',
+    `import agent from './agent';
+     const ArticleActions = (props) => {
+       const del = () => { props.onClickDelete(agent.Articles.del(props.slug)); };
+       return <button onClick={del}>Delete Article</button>;
+     };
+     export default ArticleActions;`,
+  );
+  put(
+    'web/src/Follow.js',
+    `import agent from './agent';
+     const mapDispatchToProps = (dispatch) => ({
+       onFollow: (name) => dispatch({ type: 'FOLLOW', payload: agent.Profile.follow(name) }),
+     });
+     const Follow = (props) => {
+       let classes = 'btn btn-sm action-btn';
+       const handleClick = () => props.onFollow(props.name);
+       return (
+         <button className={classes} onClick={handleClick}>
+           &nbsp;
+           {props.following ? 'Unfollow' : 'Follow'}
+         </button>
+       );
+     };
+     export default connect(() => ({}), mapDispatchToProps)(Follow);`,
+  );
+  put(
+    'web/src/Tabs.js',
+    `import agent from './agent';
+     const YourFeedTab = (props) => {
+       const clickHandler = () => props.onTabClick(agent.Articles.feed());
+       return <a onClick={clickHandler}>Your Feed</a>;
+     };
+     const GlobalFeedTab = (props) => {
+       const clickHandler = () => props.onTabClick(agent.Articles.all());
+       return <a onClick={clickHandler}>Global Feed</a>;
+     };
+     export { YourFeedTab, GlobalFeedTab };`,
+  );
+  put(
+    'web/src/authSlice.js',
+    `import axios from 'axios';
+     export const register = createAsyncThunk('auth/register', async (user) => (await axios.post('/api/users', user)).data);
+     export const deleteGoal = createAsyncThunk('goals/delete', async (id) => axios.delete('/api/goals/' + id));
+     export const useStore = create((set) => ({ load: async () => set({ items: await axios.get('/api/items') }) }));`,
+  );
+  put(
+    'web/src/Register.js',
+    `import { deleteGoal, register, useStore } from './authSlice';
+     const Register = () => {
+       const dispatch = useDispatch();
+       const { load } = useStore();
+       return (
+         <div>
+           <button onClick={() => dispatch(register({}))}>Register</button>
+         </div>
+       );
+     };
+     export default Register;`,
+  );
+  put(
+    'web/src/GoalItem.js',
+    `import { deleteGoal } from './authSlice';
+     function GoalItem({ goal }) {
+       const dispatch = useDispatch();
+       return <div><h2>{goal.text}</h2><button onClick={() => dispatch(deleteGoal(goal._id))}>X</button></div>;
+     }
+     export default GoalItem;`,
+  );
+  put(
+    'web/src/serviceWorker.js',
+    `export function register() { navigator.serviceWorker.register('/sw.js'); }`,
+  );
+  const graph = scan({ root: app }).graph;
+  const reach = (label: string): string[] => {
+    const action = graph.nodesOfKind('ui-action').find((node) => node.label === label);
+    if (!action) return [`no action "${label}"`];
+    return [...graph.reachable(action.id, { kinds: ['triggers', 'calls', 'requests'] }).keys()]
+      .map((id) => graph.node(id))
+      .filter((node) => node?.kind === 'api-call')
+      .map((node) => node!.label)
+      .sort();
+  };
+  const routeOps = (label: string): string[] => {
+    const route = graph.nodesOfKind('route').find((node) => node.label === label);
+    if (!route) return [`no route "${label}"`];
+    return [...graph.reachable(route.id, { kinds: ['calls', 'queries'] }).keys()]
+      .map((id) => graph.node(id))
+      .filter((node) => node?.kind === 'db-op')
+      .map((node) => `${node!.label}:${node!.meta?.['effect']}`)
+      .sort();
+  };
+
+  it('puts Express routes under the prefix they are mounted at', () => {
+    const routes = graph.nodesOfKind('route').map((node) => node.label);
+    expect(routes).toEqual(
+      expect.arrayContaining(['GET /goals', 'DELETE /goals/:param', 'POST /v1/users']),
+    );
+    expect(routes).not.toContain('GET /');
+  });
+
+  it('follows an Express route into its controller, service and model', () => {
+    expect(routeOps('GET /goals')).toEqual(['goals.find:read']);
+    expect(routeOps('POST /v1/users')).toEqual(['users.create:create']);
+    expect(routeOps('DELETE /goals/:param')).toEqual([
+      'goals.findById:read',
+      'goals.remove:delete',
+    ]);
+  });
+
+  it('reads each Pages Router verb from its own case', () => {
+    expect(routeOps('GET /pets')).toEqual(['pets.find:read']);
+    expect(routeOps('POST /pets')).toEqual(['pets.create:create']);
+    expect(graph.nodesOfKind('route').map((node) => node.label)).not.toContain('PUT /pets');
+  });
+
+  it('follows a click through a service object, Redux connect and a thunk', () => {
+    expect(reach('Delete Article')).toEqual(['DELETE /articles/:param']);
+    expect(reach('Unfollow')).toEqual(['POST /profiles/:param/follow']);
+    expect(reach('Register')).toEqual(['POST /users']);
+  });
+
+  it('keeps each component’s own handler when two in a file share a name', () => {
+    expect(reach('Your Feed')).toEqual(['GET /articles/feed']);
+    expect(reach('Global Feed')).toEqual(['GET /articles']);
+  });
+
+  it('does not treat a store factory as one function', () => {
+    expect(
+      graph.allNodes().some((node) => node.label === 'useStore' && node.kind === 'handler'),
+    ).toBe(false);
+  });
+
+  it('names a button by what it does, not by dispatch or its CSS classes', () => {
+    const labels = graph.nodesOfKind('ui-action').map((node) => node.label);
+    expect(labels).toEqual(expect.arrayContaining(['Delete Goal', 'Unfollow']));
+    expect(labels.join()).not.toMatch(/Dispatch|btn/);
+  });
+});

@@ -60,7 +60,10 @@ export function analyzeFileRoutes(
      * they get separate handlers, and each one's queries are scoped to its own
      * body.
      */
-    const perVerb = verbFunctions(file);
+    const exported = verbFunctions(file);
+    // Pages Router: `case 'GET':` / `if (method === 'GET')` branches, when every verb has one.
+    const branches = exported.size > 0 ? exported : methodBranches(file);
+    const perVerb = methods.every((method) => branches.has(method)) ? branches : exported;
 
     for (const method of methods) {
       const routeId = ids.route(method, path);
@@ -231,16 +234,15 @@ function methodsOf(file: SourceFile, rel: string): HttpMethod[] {
   ];
   for (const comparison of file.getDescendantsOfKind(SyntaxKind.BinaryExpression)) {
     if (!COMPARES.includes(comparison.getOperatorToken().getKind())) continue;
-    const left = comparison.getLeft().getText();
     const right = comparison.getRight();
-    if (!/\.method$/.test(left)) continue;
+    if (!readsMethod(comparison.getLeft())) continue;
     const value = readString(right)?.toUpperCase();
     if (value && isHttpMethod(value)) found.add(value);
   }
 
   // `switch (req.method) { case 'POST': }`
   for (const statement of file.getDescendantsOfKind(SyntaxKind.SwitchStatement)) {
-    if (!/\.method$/.test(statement.getExpression().getText())) continue;
+    if (!readsMethod(statement.getExpression())) continue;
     for (const clause of statement.getClauses()) {
       if (!Node.isCaseClause(clause)) continue;
       const value = readString(clause.getExpression())?.toUpperCase();
@@ -252,7 +254,7 @@ function methodsOf(file: SourceFile, rel: string): HttpMethod[] {
   for (const call of callsIn(file)) {
     if (calleeMember(call) !== 'includes') continue;
     const [argument] = call.getArguments();
-    if (!argument || !/\.method$/.test(argument.getText())) continue;
+    if (!argument || !readsMethod(argument)) continue;
     const receiver = call.getExpression();
     if (!Node.isPropertyAccessExpression(receiver)) continue;
     const array = receiver.getExpression();
@@ -264,6 +266,57 @@ function methodsOf(file: SourceFile, rel: string): HttpMethod[] {
   }
 
   return found.size > 0 ? [...found] : [...HTTP_METHODS];
+}
+
+/**
+ * `req.method`, or a name bound to it: `const { method } = req`, `const m = req.method`.
+ */
+function readsMethod(node: Node): boolean {
+  if (/\.method$/.test(node.getText())) return true;
+  if (!Node.isIdentifier(node)) return false;
+  return (node.getSymbol()?.getDeclarations() ?? []).some(
+    (declaration) =>
+      (Node.isBindingElement(declaration) &&
+        (declaration.getPropertyNameNode()?.getText() ?? declaration.getName()) === 'method') ||
+      (Node.isVariableDeclaration(declaration) &&
+        /\.method$/.test(declaration.getInitializer()?.getText() ?? '')),
+  );
+}
+
+/**
+ * Each verb's own code in a Pages Router handler: the `case 'GET':` clause (or
+ * the next one with statements, for `case 'PUT': case 'PATCH':`), or the body of
+ * `if (req.method === 'GET')`. Without it every verb carried every query in the
+ * file, so a GET looked like it also ran the POST's `create`.
+ */
+export function methodBranches(file: SourceFile): Map<HttpMethod, Node> {
+  const out = new Map<HttpMethod, Node>();
+  for (const statement of file.getDescendantsOfKind(SyntaxKind.SwitchStatement)) {
+    if (!readsMethod(statement.getExpression())) continue;
+    const clauses = statement.getClauses();
+    clauses.forEach((clause, at) => {
+      if (!Node.isCaseClause(clause)) return;
+      const value = readString(clause.getExpression())?.toUpperCase();
+      if (!value || !isHttpMethod(value) || out.has(value)) return;
+      const body = clauses.slice(at).find((each) => each.getStatements().length > 0);
+      if (body) out.set(value, body);
+    });
+  }
+  for (const statement of file.getDescendantsOfKind(SyntaxKind.IfStatement)) {
+    const condition = statement.getExpression();
+    if (!Node.isBinaryExpression(condition)) continue;
+    const operator = condition.getOperatorToken().getKind();
+    if (
+      operator !== SyntaxKind.EqualsEqualsEqualsToken &&
+      operator !== SyntaxKind.EqualsEqualsToken
+    )
+      continue;
+    if (!readsMethod(condition.getLeft())) continue;
+    const value = readString(condition.getRight())?.toUpperCase();
+    if (value && isHttpMethod(value) && !out.has(value))
+      out.set(value, statement.getThenStatement());
+  }
+  return out;
 }
 
 /** One method node per route file, named after the file. */

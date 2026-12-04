@@ -2,7 +2,10 @@ import { Node, SyntaxKind, type SourceFile } from 'ts-morph';
 import type { FlowGraph } from '../graph/graph.js';
 import { ids } from '../graph/ids.js';
 import { calleeName, callsIn, functionName, lineOf } from './ast.js';
+import { resolveValue } from './binding.js';
+import type { ExpressHandler } from './backend.js';
 import { classifyFile, isFileSystemRoute, isServerCandidate } from './classify.js';
+import { methodBranches } from './fileroutes.js';
 import { HTTP_METHODS } from './http.js';
 import { linkDbOperations, type CollectionAliases } from './dbaccess.js';
 import type { PrismaSchema } from './prisma.js';
@@ -36,9 +39,12 @@ export function analyzeServerModules(
   graph: FlowGraph,
   aliases?: CollectionAliases,
   prisma?: PrismaSchema,
+  expressHandlers: ExpressHandler[] = [],
 ): number {
   /** Exported function name -> the nodes declaring it. */
-  const declared = new Map<string, Array<{ id: string; file: string; exported: boolean }>>();
+  const declared: Declared = new Map();
+  /** The function node each declared module function is, for calls resolved through imports. */
+  const byScope = new Map<Node, string>();
   const bodies: Array<{ id: string; file: SourceFile; rel: string; scope: Node }> = [];
   const candidates = new Set<string>();
 
@@ -65,6 +71,7 @@ export function analyzeServerModules(
       if (list) list.push(entry);
       else declared.set(name, [entry]);
       bodies.push({ id, file, rel, scope: fn.scope });
+      byScope.set(fn.scope, id);
       candidates.add(id);
     }
   }
@@ -79,9 +86,21 @@ export function analyzeServerModules(
   // ---- 3. Join callers to those functions --------------------------------
   let linked = 0;
 
-  // Module function -> module function.
-  for (const entry of bodies) {
-    linked += linkCalls(graph, entry.scope, entry.rel, entry.id, declared);
+  // Module function -> module function, and an Express handler -> the service it calls.
+  for (const entry of [...bodies, ...expressHandlers]) {
+    // `router.get('/', getGoals)` where `getGoals` is a controller function: the handler is that function.
+    const same = byScope.get(entry.scope);
+    if (same && same !== entry.id) {
+      // Its queries are already the function's; drop the copies the route pass made.
+      for (const edge of graph.edgesFrom(entry.id)) {
+        const kind = graph.node(edge.to)?.kind;
+        if (kind === 'db-op' || kind === 'external-effect') graph.removeNode(edge.to);
+      }
+      graph.addEdge({ from: entry.id, to: same, kind: 'calls' });
+      linked += 1;
+      continue;
+    }
+    linked += linkCalls(graph, entry.scope, entry.rel, entry.id, declared, entry.file, byScope);
   }
 
   /**
@@ -103,38 +122,59 @@ export function analyzeServerModules(
     for (const verb of HTTP_METHODS) {
       const verbHandlerId = ids.method(`controller:${rel}#file-route`, verb);
       if (!graph.hasNode(verbHandlerId)) continue;
-      const scope = verbScope(file, verb);
+      const scope = verbScope(file, verb) ?? methodBranches(file).get(verb);
       if (!scope) continue;
       scoped = true;
-      linked += linkCalls(graph, scope, rel, verbHandlerId, declared);
+      linked += linkCalls(graph, scope, rel, verbHandlerId, declared, file, byScope);
     }
     if (scoped) continue;
 
     const handlerId = ids.method(`controller:${rel}#file-route`, 'handler');
     if (!graph.hasNode(handlerId)) continue;
-    linked += linkCalls(graph, file, rel, handlerId, declared);
+    linked += linkCalls(graph, file, rel, handlerId, declared, file, byScope);
   }
 
   pruneQuerylessModules(graph, candidates);
   return linked;
 }
 
+type Declared = Map<string, Array<{ id: string; file: string; exported: boolean }>>;
+
 /**
- * Bare-identifier calls in `scope` that name a declared module function.
+ * Calls in `scope` to a declared module function.
  *
- * Bare identifiers only: `foo.bar()` is a method on some object, not an import,
- * and guessing otherwise invents edges.
+ * First by following the callee to its declaration (`userService.createUser`
+ * through `require('../services')`), which is exact. Otherwise bare identifiers
+ * by name: `foo.bar()` that resolves nowhere is a method on some object, and
+ * guessing it invents edges.
  */
 function linkCalls(
   graph: FlowGraph,
   scope: Node,
   rel: string,
   fromId: string,
-  declared: Map<string, Array<{ id: string; file: string; exported: boolean }>>,
+  declared: Declared,
+  file: SourceFile,
+  byScope: Map<Node, string>,
 ): number {
   let linked = 0;
   for (const call of callsIn(scope)) {
     const callee = calleeName(call);
+    const expression = call.getExpression();
+    if (Node.isIdentifier(expression) || Node.isPropertyAccessExpression(expression)) {
+      const found = resolveValue(file, expression)?.node;
+      const resolvedId = found ? byScope.get(found) : undefined;
+      if (resolvedId && resolvedId !== fromId) {
+        graph.addEdge({
+          from: fromId,
+          to: resolvedId,
+          kind: 'calls',
+          meta: { line: lineOf(call) },
+        });
+        linked += 1;
+        continue;
+      }
+    }
     if (!callee || callee.includes('.')) continue;
     // A module's private helper is only callable from inside that module.
     const targets = declared
@@ -220,7 +260,14 @@ function exportedFunctions(file: SourceFile): ExportedFunction[] {
     for (const declaration of statement.getDeclarations()) {
       const initializer = declaration.getInitializer();
       if (!initializer) continue;
+      // `const createUser = catchAsync(async (req, res) => { ... })` is a function too.
+      const wrapped =
+        Node.isCallExpression(initializer) &&
+        initializer
+          .getArguments()
+          .some((arg) => Node.isArrowFunction(arg) || Node.isFunctionExpression(arg));
       if (
+        !wrapped &&
         !Node.isArrowFunction(initializer) &&
         !Node.isFunctionExpression(initializer) &&
         initializer.getKind() !== SyntaxKind.ArrowFunction

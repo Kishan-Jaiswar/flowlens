@@ -74,6 +74,7 @@ export function collectConstants(loaded: LoadedProject): ConstantTable {
   };
   const clients = new Set<string>();
   const bases = clientBases(loaded, read, clients);
+  learnWrapperObjects(loaded, clients);
   const resolver = moduleResolver(loaded);
   /** `name` as `file` sees it: declared there, or imported from a scanned file. */
   const scoped = (name: string, file: SourceFile): string | undefined => {
@@ -234,6 +235,38 @@ function clientBases(
   }
   for (const name of ambiguous) bases.delete(name);
   return bases;
+}
+
+const OBJECT_VERBS = /^(get|post|put|patch|delete|del)$/;
+
+/**
+ * An object whose verb-named methods send through a client is a client too:
+ *
+ *   const requests = { get: (url) => superagent.get(`${API_ROOT}${url}`), post: … };
+ *   requests.post('/users/login', { user })      // POST /users/login
+ */
+function learnWrapperObjects(loaded: LoadedProject, clients: Set<string>): void {
+  const senders = new Set(['axios', 'superagent', 'ky', ...clients]);
+  for (const file of loaded.sourceFiles)
+    for (const declaration of file.getVariableDeclarations()) {
+      const init = declaration.getInitializer();
+      if (!init || !Node.isObjectLiteralExpression(init)) continue;
+      const sends = init.getProperties().some((property) => {
+        if (!Node.isPropertyAssignment(property) && !Node.isMethodDeclaration(property))
+          return false;
+        if (!OBJECT_VERBS.test(property.getName())) return false;
+        return property.getDescendantsOfKind(SyntaxKind.CallExpression).some((call) => {
+          const callee = call.getExpression();
+          if (Node.isIdentifier(callee)) return callee.getText() === 'fetch';
+          return (
+            Node.isPropertyAccessExpression(callee) &&
+            OBJECT_VERBS.test(callee.getName()) &&
+            senders.has(callee.getExpression().getText())
+          );
+        });
+      });
+      if (sends) clients.add(declaration.getName());
+    }
 }
 
 /** A base that replaces the client's: `<env:PG_API=/api>` or `https://host/api`. */

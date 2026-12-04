@@ -1,7 +1,7 @@
-import { dirname, join } from 'node:path';
 import {
   Node,
   SyntaxKind,
+  type CallExpression,
   type ClassDeclaration,
   type MethodDeclaration,
   type ObjectLiteralExpression,
@@ -26,10 +26,11 @@ import {
   readPathLike,
   readString,
 } from './ast.js';
+import { importedFile, resolveValue } from './binding.js';
 import { classifyFile, isServerCandidate } from './classify.js';
 import { linkDbOperations, type CollectionAliases } from './dbaccess.js';
 import { linkExternalEffects } from './effects.js';
-import { HTTP_METHODS, joinRoutePath, normalizePath, type HttpMethod } from './http.js';
+import { HTTP_METHODS, joinRoutePath, type HttpMethod } from './http.js';
 import { linkExpressMiddleware, linkNestMiddleware } from './middleware.js';
 import { collectionNameOf, dbEffectOf, upsertsIn, type DbEffect } from './mongo.js';
 import { prismaEffectOf, prismaTableOf, type PrismaSchema } from './prisma.js';
@@ -94,6 +95,15 @@ export interface BackendIndex {
    * Empty when it registers none: then every `@Schema()` class counts.
    */
   registered?: Set<string>;
+  /** Express handlers and the code they run, for the module pass to follow into services. */
+  expressHandlers: ExpressHandler[];
+}
+
+export interface ExpressHandler {
+  id: string;
+  file: SourceFile;
+  rel: string;
+  scope: Node;
 }
 
 export interface BackendConfig {
@@ -129,7 +139,7 @@ export function analyzeBackend(
   graph: FlowGraph,
   config: BackendConfig = DEFAULT_BACKEND_CONFIG,
 ): BackendIndex {
-  const index: BackendIndex = { classes: new Map(), collections: new Map() };
+  const index: BackendIndex = { classes: new Map(), collections: new Map(), expressHandlers: [] };
 
   const safely = (label: string, run: () => void) => {
     try {
@@ -170,8 +180,15 @@ export function analyzeBackend(
     });
   }
 
+  const mounts = expressMounts(
+    serverFiles.map(({ file }) => file),
+    config,
+  );
+  const relOf = (file: SourceFile) => loaded.rel(file);
   for (const { file, rel } of serverFiles) {
-    safely(rel, () => declareExpressRoutes(file, rel, graph, config));
+    safely(rel, () =>
+      declareExpressRoutes(file, rel, graph, config, mounts.get(file) ?? [''], relOf, index),
+    );
   }
 
   return index;
@@ -938,20 +955,6 @@ function enumValuesOf(value: Node | undefined, depth = 0): string[] {
   return [];
 }
 
-/** A relative import's file among the scanned ones: `'../entities/patient.entity'`. */
-function importedFile(from: SourceFile, specifier: string): SourceFile | undefined {
-  if (!specifier.startsWith('.')) return undefined;
-  const base = join(dirname(from.getFilePath()), specifier);
-  for (const candidate of [
-    base,
-    ...['.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.js'].map((ext) => base + ext),
-  ]) {
-    const found = from.getProject().getSourceFile(candidate);
-    if (found) return found;
-  }
-  return undefined;
-}
-
 /** What a loaded document's own write methods do to its record. */
 const DOCUMENT_WRITES: Record<string, DbEffect> = {
   save: 'update',
@@ -1112,79 +1115,247 @@ function declareExpressRoutes(
   rel: string,
   graph: FlowGraph,
   config: BackendConfig,
+  prefixes: string[],
+  relOf: (file: SourceFile) => string,
+  index: BackendIndex,
 ): void {
   const routers = findRouterNames(file);
   if (routers.size === 0) return;
 
   for (const call of callsIn(file)) {
-    const receiver = calleeReceiver(call);
     const member = calleeMember(call).toUpperCase();
-    if (!receiver || !(HTTP_METHODS as readonly string[]).includes(member)) continue;
-    const receiverTail = receiver.split('.').pop() ?? receiver;
-    if (!routers.has(receiverTail)) continue;
-
-    const args = call.getArguments();
-    const rawPath = readPathLike(args[0], config.resolveConstant);
+    if (!(HTTP_METHODS as readonly string[]).includes(member)) continue;
+    const declared = routeDeclaration(call, routers);
+    if (!declared) continue;
+    const rawPath = readPathLike(declared.path, config.resolveConstant);
     if (!rawPath) continue;
-    const path = normalizePath(rawPath, config.apiPrefixes);
-    const routeId = ids.route(member, path);
-    graph.addNode({
-      id: routeId,
-      kind: 'route',
-      label: `${member} ${path}`,
-      source: { file: rel, line: lineOf(call) },
-      meta: { httpMethod: member, path, framework: 'express' },
-    });
 
     // The last function-ish argument is the handler; earlier ones are middleware.
+    const args = [declared.path, ...declared.handlers];
     const handlerIndex = args.findLastIndex(
-      (argument) =>
-        Node.isArrowFunction(argument) ||
-        Node.isFunctionExpression(argument) ||
-        Node.isIdentifier(argument),
+      (argument, at) =>
+        at > 0 &&
+        (Node.isArrowFunction(argument) ||
+          Node.isFunctionExpression(argument) ||
+          Node.isIdentifier(argument) ||
+          Node.isPropertyAccessExpression(argument)),
     );
     const handler = handlerIndex === -1 ? undefined : args[handlerIndex];
+    const handlerId = handler
+      ? declareExpressHandler(handler, file, rel, graph, config, relOf, index)
+      : undefined;
 
-    /**
-     * The arguments between the path and the handler, which this pass used to
-     * discard. `router.post('/orders', requireAuth, rateLimit, create)` is the
-     * standard way to protect a route, and dropping those two names hid the
-     * reason the route 401s from every flow that runs through it.
-     */
-    if (handlerIndex > 1) {
-      linkExpressMiddleware(args, handlerIndex, routeId, rel, graph);
-    }
-
-    if (!handler) continue;
-
-    const name = Node.isIdentifier(handler)
-      ? handler.getText()
-      : (functionName(handler as never) ?? `handler@${lineOf(handler)}`);
-    const handlerId = ids.method(`controller:${rel}#express`, name);
-    graph.addNode({
-      id: handlerId,
-      kind: 'method',
-      label: name,
-      source: { file: rel, line: lineOf(handler) },
-      meta: { framework: 'express' },
-    });
-    graph.addEdge({ from: routeId, to: handlerId, kind: 'calls' });
-
-    /**
-     * The handler's own database work.
-     *
-     * An inline `async (req, res) => { await Note.create(...) }` holds the
-     * queries that a Nest service would keep in a class, so without this an
-     * Express backend yields routes with nothing behind them.
-     */
-    const body = Node.isIdentifier(handler)
-      ? (file.getVariableDeclaration(handler.getText())?.getInitializer() ??
-        file.getFunction(handler.getText()))
-      : handler;
-    if (body) {
-      linkDbOperations(body, file, rel, graph, handlerId, config.collectionAliases, config.prisma);
+    for (const prefix of prefixes) {
+      const path = joinRoutePath(prefix, rawPath, config.apiPrefixes);
+      const routeId = ids.route(member, path);
+      graph.addNode({
+        id: routeId,
+        kind: 'route',
+        label: `${member} ${path}`,
+        source: { file: rel, line: lineOf(call) },
+        meta: { httpMethod: member, path, framework: 'express' },
+      });
+      /**
+       * The arguments between the path and the handler. `router.post('/orders',
+       * requireAuth, rateLimit, create)` is the standard way to protect a route,
+       * and dropping those names hid the reason the route 401s.
+       */
+      if (handlerIndex > 1) linkExpressMiddleware(args, handlerIndex, routeId, rel, graph);
+      if (handlerId) graph.addEdge({ from: routeId, to: handlerId, kind: 'calls' });
     }
   }
+}
+
+/**
+ * The path and handlers of `router.get('/x', h)`, or of one verb in
+ * `router.route('/x').get(h).post(h2)`, where the path sits on `.route()`.
+ */
+function routeDeclaration(
+  call: CallExpression,
+  routers: Set<string>,
+): { path: Node; handlers: Node[] } | undefined {
+  const callee = call.getExpression();
+  if (!Node.isPropertyAccessExpression(callee)) return undefined;
+  let receiver = callee.getExpression();
+  // Earlier verbs in the chain: `.route('/x').get(a)` in front of `.post(b)`.
+  while (
+    Node.isCallExpression(receiver) &&
+    (HTTP_METHODS as readonly string[]).includes(calleeMember(receiver).toUpperCase())
+  ) {
+    const inner = receiver.getExpression();
+    if (!Node.isPropertyAccessExpression(inner)) return undefined;
+    receiver = inner.getExpression();
+  }
+  const isRouter = (node: Node) => routers.has(node.getText().split('.').pop() ?? '');
+  if (Node.isCallExpression(receiver) && calleeMember(receiver) === 'route') {
+    const owner = receiver.getExpression();
+    const path = receiver.getArguments()[0];
+    if (!Node.isPropertyAccessExpression(owner) || !path || !isRouter(owner.getExpression())) {
+      return undefined;
+    }
+    return { path, handlers: call.getArguments() };
+  }
+  const [path, ...handlers] = call.getArguments();
+  return path && isRouter(receiver) ? { path, handlers } : undefined;
+}
+
+/**
+ * The handler's node, and its own database work.
+ *
+ * Found where it is written: inline, in this file, or in the controller it is
+ * imported from (`const { getGoals } = require('../controllers/goalController')`,
+ * `authController.register`). Without that, an Express app laid out as routes,
+ * controllers and services reached no collection.
+ */
+function declareExpressHandler(
+  handler: Node,
+  file: SourceFile,
+  rel: string,
+  graph: FlowGraph,
+  config: BackendConfig,
+  relOf: (file: SourceFile) => string,
+  index: BackendIndex,
+): string {
+  const name = Node.isIdentifier(handler)
+    ? handler.getText()
+    : Node.isPropertyAccessExpression(handler)
+      ? handler.getName()
+      : (functionName(handler as never) ?? `handler@${lineOf(handler)}`);
+  const resolved =
+    Node.isIdentifier(handler) || Node.isPropertyAccessExpression(handler)
+      ? resolveValue(file, handler)
+      : { file, node: handler };
+  const body = resolved?.node;
+  const bodyFile = body ? resolved.file : file;
+  const bodyRel = bodyFile === file ? rel : relOf(bodyFile);
+  const handlerId = ids.method(`controller:${rel}#express`, name);
+  if (graph.hasNode(handlerId)) return handlerId;
+  graph.addNode({
+    id: handlerId,
+    kind: 'method',
+    label: name,
+    source: { file: bodyRel, line: lineOf(body ?? handler) },
+    meta: { framework: 'express' },
+  });
+  if (body) {
+    linkDbOperations(
+      body,
+      bodyFile,
+      bodyRel,
+      graph,
+      handlerId,
+      config.collectionAliases,
+      config.prisma,
+    );
+    index.expressHandlers.push({ id: handlerId, file: bodyFile, rel: bodyRel, scope: body });
+  }
+  return handlerId;
+}
+
+/**
+ * The prefixes each router file is served under.
+ *
+ *   app.use('/api/goals', require('./routes/goalRoutes'))
+ *   routes.forEach((route) => router.use(route.path, route.route))
+ *
+ * Mounts nest (`app.use('/v1', v1)` over `v1.use('/users', users)`), so a file's
+ * prefixes are its parents' prefixes joined with its own. A file nobody mounts
+ * is served at the root.
+ */
+function expressMounts(files: SourceFile[], config: BackendConfig): Map<SourceFile, string[]> {
+  const parents = new Map<SourceFile, Array<{ parent: SourceFile; prefix: string }>>();
+  for (const file of files) {
+    const routers = findRouterNames(file);
+    if (routers.size === 0) continue;
+    for (const call of callsIn(file)) {
+      if (calleeMember(call) !== 'use') continue;
+      const receiver = calleeReceiver(call);
+      if (!receiver || !routers.has(receiver.split('.').pop() ?? '')) continue;
+      for (const { prefix, router } of mountsOf(call, file, config)) {
+        const target = resolveValue(file, router);
+        if (!target || target.file === file) continue;
+        // A module, or the router it exports; not middleware (`authLimiter`).
+        if (target.node && !isRouterFactory(target.node)) continue;
+        const list = parents.get(target.file) ?? [];
+        list.push({ parent: file, prefix });
+        parents.set(target.file, list);
+      }
+    }
+  }
+
+  const prefixesOf = (file: SourceFile, seen: Set<SourceFile>): string[] => {
+    const mounts = parents.get(file);
+    if (!mounts || seen.has(file)) return [''];
+    seen.add(file);
+    const out = mounts.flatMap(({ parent, prefix }) =>
+      prefixesOf(parent, seen).map((above) => `${above}/${prefix}`.replace(/\/+/g, '/')),
+    );
+    seen.delete(file);
+    return [...new Set(out)];
+  };
+  const result = new Map<SourceFile, string[]>();
+  for (const file of parents.keys()) result.set(file, prefixesOf(file, new Set()));
+  return result;
+}
+
+/** The `(prefix, router)` pairs one `.use()` call mounts. */
+function mountsOf(
+  call: CallExpression,
+  file: SourceFile,
+  config: BackendConfig,
+): Array<{ prefix: string; router: Node }> {
+  const [first, ...rest] = call.getArguments();
+  const router = rest.at(-1);
+  if (!first || !router) return [];
+  const prefix = readPathLike(first, config.resolveConstant);
+  if (prefix !== undefined) return prefix.startsWith('/') ? [{ prefix, router }] : [];
+
+  // `defaultRoutes.forEach((route) => router.use(route.path, route.route))`
+  if (!Node.isPropertyAccessExpression(first) || !Node.isPropertyAccessExpression(router))
+    return [];
+  const item = first.getExpression().getText();
+  if (router.getExpression().getText() !== item) return [];
+  const callback = call.getFirstAncestor(
+    (node) => Node.isArrowFunction(node) || Node.isFunctionExpression(node),
+  );
+  const loop = callback?.getParent();
+  if (
+    !callback ||
+    !(Node.isArrowFunction(callback) || Node.isFunctionExpression(callback)) ||
+    callback.getParameters()[0]?.getName() !== item ||
+    !loop ||
+    !Node.isCallExpression(loop) ||
+    !['forEach', 'map'].includes(calleeMember(loop))
+  ) {
+    return [];
+  }
+  const list = calleeReceiver(loop);
+  const array = list ? file.getVariableDeclaration(list)?.getInitializer() : undefined;
+  if (!array || !Node.isArrayLiteralExpression(array)) return [];
+  const out: Array<{ prefix: string; router: Node }> = [];
+  for (const element of array.getElements()) {
+    if (!Node.isObjectLiteralExpression(element)) continue;
+    const pathProperty = element.getProperty(first.getName());
+    const routerProperty = element.getProperty(router.getName());
+    const path = Node.isPropertyAssignment(pathProperty)
+      ? readPathLike(pathProperty.getInitializer(), config.resolveConstant)
+      : undefined;
+    const target = Node.isPropertyAssignment(routerProperty)
+      ? routerProperty.getInitializer()
+      : Node.isShorthandPropertyAssignment(routerProperty)
+        ? routerProperty.getNameNode()
+        : undefined;
+    if (path?.startsWith('/') && target) out.push({ prefix: path, router: target });
+  }
+  return out;
+}
+
+function isRouterFactory(node: Node): boolean {
+  const callee =
+    Node.isCallExpression(node) || Node.isNewExpression(node)
+      ? node.getExpression().getText().replace(/\s+/g, '')
+      : '';
+  return ROUTER_FACTORIES.test(callee);
 }
 
 /**
@@ -1207,8 +1378,9 @@ function findRouterNames(file: SourceFile): Set<string> {
 
   const names = new Set<string>();
 
-  // `const router = Router()` / `const app = express()`
-  for (const declaration of file.getVariableDeclarations()) {
+  // `const router = Router()` / `const app = express()`, also inside a `createServer()` factory
+  const declarations = file.getDescendantsOfKind(SyntaxKind.VariableDeclaration);
+  for (const declaration of declarations) {
     const initializer = declaration.getInitializer();
     if (!initializer) continue;
     const calleeText = Node.isCallExpression(initializer)
@@ -1227,7 +1399,7 @@ function findRouterNames(file: SourceFile): Set<string> {
       const name = parameter.getName();
       if (ROUTER_NAMES.has(name)) names.add(name);
     }
-    for (const declaration of file.getVariableDeclarations()) {
+    for (const declaration of declarations) {
       if (ROUTER_NAMES.has(declaration.getName())) names.add(declaration.getName());
     }
   }

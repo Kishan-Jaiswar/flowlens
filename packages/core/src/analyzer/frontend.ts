@@ -32,6 +32,7 @@ import {
   stripQuotes,
   type Functionish,
 } from './ast.js';
+import { resolveValue } from './binding.js';
 import { classifyFile, isFrontendCandidate } from './classify.js';
 import { aftermathOf } from './aftermath.js';
 import { callSequenceFacts } from './callsequence.js';
@@ -319,7 +320,17 @@ export interface FrontendConfig {
 }
 
 export const DEFAULT_FRONTEND_CONFIG: FrontendConfig = {
-  httpClients: ['axios', 'api', 'apiClient', 'http', 'httpClient', 'client', 'request', 'instance'],
+  httpClients: [
+    'axios',
+    'superagent',
+    'api',
+    'apiClient',
+    'http',
+    'httpClient',
+    'client',
+    'request',
+    'instance',
+  ],
   apiPrefixes: ['/api'],
   requestFunctionPattern:
     '^[A-Za-z0-9_]*?(get|post|put|patch|delete|head|options)[A-Za-z0-9_]*request[A-Za-z0-9_]*$',
@@ -358,6 +369,8 @@ interface PendingCall {
   guard?: CallGuard;
   /** In an effect that returns early while a state is still empty: not run on first draw. */
   idleOnMount?: boolean;
+  /** What a dotted callee (`agent.Articles.del`) resolves to; matched against `scopes`. */
+  targetNode?: Node;
 }
 
 /** A call made only when one prop is truthy (or only when it is not). */
@@ -403,6 +416,8 @@ interface DeclaredSymbol {
    */
   kind: 'hook' | 'component' | 'handler' | 'module-fn';
   file: string;
+  /** Declared inside a component body: no other file can call it. */
+  scoped?: boolean;
   /** Idempotently add this symbol's node to the graph. */
   ensure: () => void;
 }
@@ -419,6 +434,8 @@ export function analyzeFrontend(
 ): void {
   /** Global name -> declaration, used to resolve cross-file hook calls. */
   const globals = new Map<string, DeclaredSymbol[]>();
+  /** A module function's or object method's own node -> its symbol, for calls resolved through imports. */
+  const scopes = new Map<Node, DeclaredSymbol>();
   const pending: PendingCall[] = [];
   const aliases: PendingAlias[] = [];
   const contexts: ContextIndex = { hooks: new Map(), members: new Map() };
@@ -438,6 +455,7 @@ export function analyzeFrontend(
         aliases,
         contexts,
         actionProps,
+        scopes,
       );
     } catch (error) {
       // One unusual file must never end a scan of ten thousand.
@@ -445,7 +463,7 @@ export function analyzeFrontend(
     }
   }
 
-  resolvePendingCalls(graph, globals, pending, aliases, contexts, loaded);
+  resolvePendingCalls(graph, globals, pending, aliases, contexts, loaded, scopes);
   addMountActions(graph);
   nameComponentEvents(graph);
   linkPropBindings(graph, loaded);
@@ -1758,6 +1776,7 @@ function analyzeFrontendFile(
   aliases: PendingAlias[],
   contexts: ContextIndex,
   actionProps: ActionProps,
+  scopes: Map<Node, DeclaredSymbol>,
 ): void {
   /** Names declared in this file -> node id. Local wins over global. */
   const locals = new Map<string, DeclaredSymbol>();
@@ -1826,23 +1845,56 @@ function analyzeFrontendFile(
      * The node is created lazily so the graph does not fill up with utility
      * functions that turn out to be irrelevant.
      */
-    const moduleId = ids.handler(rel, 'module', name);
-    const line = lineOf(fn);
-    declare(name, {
-      id: moduleId,
-      kind: 'module-fn',
-      file: rel,
-      ensure: () => {
-        if (graph.hasNode(moduleId)) return;
-        graph.addNode({
-          id: moduleId,
-          kind: 'handler',
-          label: name,
-          source: { file: rel, line },
-          meta: { module: true, function: name },
-        });
-      },
-    });
+    const symbol = moduleFunction(graph, rel, name, lineOf(fn));
+    declare(name, symbol);
+    scopes.set(fn, symbol);
+  }
+
+  /**
+   * `export const register = createAsyncThunk('auth/register', async (user) => …)`:
+   * a function handed to a wrapper is the name's function. Redux Toolkit thunks are
+   * where a Redux app sends its requests, and `dispatch(register(data))` reached
+   * nothing while they were invisible. A wrapped component (`memo(() => <div/>)`) is not one.
+   */
+  for (const declaration of file.getVariableDeclarations()) {
+    const name = declaration.getName();
+    const init = declaration.getInitializer();
+    if (locals.has(name) || !init || !Node.isCallExpression(init)) continue;
+    const inner = init.getArguments().findLast((arg) => isFunctionish(arg));
+    if (!inner || !isFunctionish(inner) || containsJsx(inner)) continue;
+    // `create((set) => ({ …state, …actions }))` is a store, not one function: its
+    // actions are read one by one where they are used.
+    if (Node.isObjectLiteralExpression(returnedObject(inner))) continue;
+    const symbol = moduleFunction(graph, rel, name, lineOf(declaration));
+    declare(name, symbol);
+    scopes.set(inner, symbol);
+  }
+
+  /**
+   * ---- 1b. Methods of a top-level object ---------------------------------
+   *
+   * `const Articles = { del: (slug) => requests.del(`/articles/${slug}`) }`, called
+   * as `agent.Articles.del(slug)`. The service-object layout is as common as the
+   * exported-function one, and its requests had no owner, so no click reached them.
+   * Kept out of `globals`: only a call that resolves to the object reaches one.
+   */
+  for (const declaration of file.getVariableDeclarations()) {
+    // Redux `connect`: `mapDispatchToProps = (dispatch) => ({ favorite: … })` hands its
+    // members to the component as `props.favorite`.
+    const dispatchProps = declaration.getName() === 'mapDispatchToProps';
+    const object = dispatchProps
+      ? returnedObject(declaration.getInitializer())
+      : declaration.getInitializer();
+    if (!object || !Node.isObjectLiteralExpression(object)) continue;
+    for (const property of object.getProperties()) {
+      if (!Node.isPropertyAssignment(property) && !Node.isMethodDeclaration(property)) continue;
+      const scope = Node.isPropertyAssignment(property) ? property.getInitializer() : property;
+      if (!scope || !(isFunctionish(scope) || Node.isMethodDeclaration(scope))) continue;
+      const name = `${dispatchProps ? 'props' : declaration.getName()}.${property.getName()}`;
+      const symbol = moduleFunction(graph, rel, name, lineOf(scope));
+      locals.set(name, symbol);
+      scopes.set(scope, symbol);
+    }
   }
 
   // ---- 2. Handlers declared outside a component --------------------------
@@ -1918,7 +1970,7 @@ function analyzeFrontendFile(
 
   // ---- 4. HTTP calls and code calls --------------------------------------
   for (const call of callsIn(file)) {
-    const owner = inlineHookOf(call, inlineHooks) ?? ownerOf(call, rel, locals, graph);
+    const owner = inlineHookOf(call, inlineHooks) ?? ownerOf(call, rel, locals, graph, scopes);
     const request = readHttpCall(call, config);
     if (request) {
       // Still an HTTP call, so never fall through to code-call handling —
@@ -1966,6 +2018,14 @@ function analyzeFrontendFile(
      * alias table, so a receiver that is not a hook result links to nothing.
      */
     if (owner && callee.includes('.')) {
+      // `agent.Articles.del(slug)`, `goalService.createGoal(data)`: the function it names, if any.
+      const dispatched = /(?:^|\.)props\.([\w$]+)$/.exec(callee)?.[1];
+      const targetNode =
+        (dispatched ? scopeOf(locals.get(`props.${dispatched}`), scopes) : undefined) ??
+        resolveValue(file, call.getExpression())?.node;
+      if (targetNode) {
+        pending.push({ from: owner, name: callee, file: rel, targetNode, ...callPlacement(call) });
+      }
       const receiver = callee.split('.')[0];
       if (receiver && /^[A-Za-z_$][\w$]*$/.test(receiver)) {
         pending.push({
@@ -2070,7 +2130,7 @@ function analyzeComponentBody(
       },
     });
     graph.addEdge({ from: componentId, to: id, kind: 'defines' });
-    declare(name, { id, kind: 'handler', file: rel, ensure: noop });
+    declare(name, { id, kind: 'handler', file: rel, ensure: noop, scoped: true });
     linkStateReads(initializer, id, componentId, graph);
   }
 
@@ -2562,7 +2622,10 @@ function callAlternatives(attribute: JsxAttribute): string | undefined {
       handler
         .getDescendantsOfKind(SyntaxKind.CallExpression)
         .map((call) => call.getExpression())
-        .filter((callee) => Node.isIdentifier(callee) && !/^set[A-Z]/.test(callee.getText()))
+        // `dispatch(deleteGoal(id))` does one thing: `dispatch` only carries it.
+        .filter(
+          (callee) => Node.isIdentifier(callee) && !/^(set[A-Z]|dispatch$)/.test(callee.getText()),
+        )
         .map((callee) => humanizeHandler(callee.getText()))
         .filter(Boolean),
     ),
@@ -2696,7 +2759,10 @@ function singleCallName(attribute: JsxAttribute): string | undefined {
     return undefined;
   const calls = handler
     .getDescendantsOfKind(SyntaxKind.CallExpression)
-    .filter((call) => !/\.(preventDefault|stopPropagation)$/.test(call.getExpression().getText()));
+    .filter(
+      (call) =>
+        !/\.(preventDefault|stopPropagation)$|^dispatch$/.test(call.getExpression().getText()),
+    );
   if (calls.length !== 1) return undefined;
   const callee = calls[0]!.getExpression();
   if (!Node.isIdentifier(callee)) return undefined;
@@ -2932,7 +2998,12 @@ function nestedText(element: Node): string {
   };
   for (const text of element.getDescendantsOfKind(SyntaxKind.JsxText)) {
     if (ownedByInner(text)) continue;
-    const value = text.getLiteralText().replace(/\s+/g, ' ').trim();
+    // `&nbsp;` is a space on screen, not the word "nbsp".
+    const value = text
+      .getLiteralText()
+      .replace(/&nbsp;|&#160;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (hasWords(value)) candidates.push({ position: text.getStart(), text: value });
   }
   const literals: Node[] = [
@@ -2966,6 +3037,8 @@ function nestedText(element: Node): string {
   for (const expression of element.getDescendantsOfKind(SyntaxKind.JsxExpression)) {
     const shown = expression.getExpression();
     if (!shown || !Node.isIdentifier(shown) || ownedByInner(expression)) continue;
+    // `className={classes}` is an attribute, not text on screen.
+    if (Node.isJsxAttribute(expression.getParent())) continue;
     for (const value of literalChoices(declaredAbove(shown)?.getInitializer()))
       if (hasWords(value)) candidates.push({ position: shown.getStart(), text: value });
   }
@@ -3237,8 +3310,8 @@ export function readHttpCall(
     return buildRequest(method, rawPath, bodyObject(options, 'body'), config, 'fetch');
   }
 
-  // axios.post(url, body) / api.get(url)
-  const memberUpper = member.toUpperCase();
+  // axios.post(url, body) / api.get(url) / superagent.del(url)
+  const memberUpper = member === 'del' ? 'DELETE' : member.toUpperCase();
   if (isHttpMethod(memberUpper) && isClient(receiver)) {
     const rawPath = readPathLike(args[0], resolve);
     if (!rawPath) return undefined;
@@ -3620,6 +3693,7 @@ function ownerOf(
   rel: string,
   locals: Map<string, DeclaredSymbol>,
   graph: FlowGraph,
+  scopes: Map<Node, DeclaredSymbol>,
 ): DeclaredSymbol | undefined {
   const existing = (id: string): DeclaredSymbol => ({
     id,
@@ -3630,15 +3704,19 @@ function ownerOf(
 
   let current: Functionish | undefined = enclosingFunction(call);
   while (current) {
+    const own = scopes.get(current);
+    if (own) return own;
     const name = functionName(current);
     if (name) {
-      const local = locals.get(name);
-      if (local) return local;
+      // The enclosing component's own handler first: two components in one file
+      // both have a `clickHandler`, and the file-wide name table keeps only the last.
       const component = ownerComponentName(current);
       if (component) {
         const handlerId = ids.handler(rel, component, name);
         if (graph.hasNode(handlerId)) return existing(handlerId);
       }
+      const local = locals.get(name);
+      if (local) return local;
     } else {
       /**
        * An anonymous function — almost always an inline JSX callback such as
@@ -3837,6 +3915,7 @@ function resolvePendingCalls(
   aliases: PendingAlias[],
   contexts: ContextIndex,
   loaded: LoadedProject,
+  scopes: Map<Node, DeclaredSymbol>,
 ): void {
   const aliasTable = new Map<string, PendingAlias>();
   /** The file a name in `file` is imported from: picks one of several same-named functions. */
@@ -3876,6 +3955,16 @@ function resolvePendingCalls(
   };
 
   for (const call of pending) {
+    if (call.targetNode) {
+      const target = scopes.get(call.targetNode);
+      if (!target || target.id === call.from.id) continue;
+      call.from.ensure();
+      target.ensure();
+      if (call.from.kind === 'module-fn') touched.add(call.from.id);
+      if (target.kind === 'module-fn') touched.add(target.id);
+      link(call.from.id, target.id, call);
+      continue;
+    }
     // `createCustomer()` in this file may really mean `useCreateCustomer()`.
     const alias = aliasTable.get(`${call.file}::${call.name}`);
     const aliased = alias?.hookName;
@@ -3893,12 +3982,19 @@ function resolvePendingCalls(
     const candidates = globals.get(name);
     if (!candidates || candidates.length === 0) continue;
     // Prefer a declaration in the same file, then the one it imports, then a unique global one.
-    const sameFile = candidates.find((c) => c.file === call.file);
+    // A handler inside another file's component is out of reach: `onClose()` from props is not it.
+    // The caller's own component first: two components in one file each have a `createAppointment`.
+    const componentOf = (id: string) => id.split('#')[1]?.split('.')[0];
+    const sameFile =
+      candidates.find(
+        (c) => c.file === call.file && componentOf(c.id) === componentOf(call.from.id),
+      ) ?? candidates.find((c) => c.file === call.file);
+    const reachable = candidates.filter((c) => !c.scoped);
     const imported =
-      !sameFile && candidates.length > 1
-        ? candidates.find((c) => c.file === importedFrom(call.file, name))
+      !sameFile && reachable.length > 1
+        ? reachable.find((c) => c.file === importedFrom(call.file, name))
         : undefined;
-    const target = sameFile ?? imported ?? (candidates.length === 1 ? candidates[0] : undefined);
+    const target = sameFile ?? imported ?? (reachable.length === 1 ? reachable[0] : undefined);
     if (!target || target.id === call.from.id) continue;
 
     // Both ends must exist before they can be joined; lazily-declared module
@@ -4252,6 +4348,48 @@ function variablesByName(scope: Node): Map<string, VariableDeclaration> {
  * is not part of a feature flow, so it is removed rather than left to clutter
  * the graph and the impact counts.
  */
+/** `(dispatch) => ({ … })` or `function (dispatch) { return { … } }`: the object it returns. */
+function returnedObject(fn: Node | undefined): Node | undefined {
+  if (!fn || !(Node.isArrowFunction(fn) || Node.isFunctionExpression(fn))) return undefined;
+  const body = fn.getBody();
+  if (Node.isParenthesizedExpression(body)) return body.getExpression();
+  if (Node.isObjectLiteralExpression(body)) return body;
+  return body
+    .getDescendantsOfKind(SyntaxKind.ReturnStatement)
+    .find((statement) => statement.getFirstAncestor(isFunctionish) === fn)
+    ?.getExpression();
+}
+
+/** The node a symbol in `scopes` was registered for. */
+function scopeOf(
+  symbol: DeclaredSymbol | undefined,
+  scopes: Map<Node, DeclaredSymbol>,
+): Node | undefined {
+  if (!symbol) return undefined;
+  for (const [node, each] of scopes) if (each === symbol) return node;
+  return undefined;
+}
+
+/** A module-level function, its node made only once something calls it or it sends a request. */
+function moduleFunction(graph: FlowGraph, rel: string, name: string, line: number): DeclaredSymbol {
+  const id = ids.handler(rel, 'module', name);
+  return {
+    id,
+    kind: 'module-fn',
+    file: rel,
+    ensure: () => {
+      if (graph.hasNode(id)) return;
+      graph.addNode({
+        id,
+        kind: 'handler',
+        label: name,
+        source: { file: rel, line },
+        meta: { module: true, function: name },
+      });
+    },
+  };
+}
+
 function pruneUnusedModuleFunctions(graph: FlowGraph, candidates: Set<string>): void {
   for (const id of candidates) {
     if (!graph.hasNode(id)) continue;

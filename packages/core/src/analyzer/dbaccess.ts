@@ -115,9 +115,9 @@ export function linkDbOperations(
     const table = prismaTableOf(receiver, prisma);
     const prismaEffect = table ? prismaEffectOf(operation) : undefined;
 
-    // A loaded document saved back: `const doc = await Note.findById(id); doc.title = t; await doc.save()`.
+    // A loaded document written back: `const doc = await Note.findById(id); await doc.save()` / `doc.remove()`.
     const load =
-      !table && operation === 'save' && /^[A-Za-z_$][\w$]*$/.test(receiver)
+      !table && LOADED_WRITES[operation] && /^[A-Za-z_$][\w$]*$/.test(receiver)
         ? loadedFrom(receiver, call)
         : undefined;
     const loadReceiver = load ? calleeReceiver(load) : undefined;
@@ -127,7 +127,7 @@ export function linkDbOperations(
         : undefined;
 
     const effect = savedFrom
-      ? 'update'
+      ? LOADED_WRITES[operation]
       : (prismaEffect ?? (table ? undefined : dbEffectOf(operation)));
     if (!effect) continue;
     const access = effect === 'read' ? 'read' : 'write';
@@ -177,6 +177,15 @@ export function linkDbOperations(
 
   return linked;
 }
+
+/** What a loaded Mongoose document's own methods do to its record. */
+const LOADED_WRITES: Record<string, 'update' | 'delete'> = {
+  save: 'update',
+  update: 'update',
+  updateOne: 'update',
+  remove: 'delete',
+  deleteOne: 'delete',
+};
 
 /**
  * Which collection a receiver refers to.
